@@ -1,9 +1,8 @@
 import imaplib
 import email
 from email.header import decode_header
-import sqlite3
 from typing import Dict, Any, List, Tuple
-from db import get_db_connection, utc_now_iso
+from db import get_active_in_sequence_leads, update_lead_status
 
 
 def test_imap_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
@@ -64,118 +63,97 @@ def sync_inbox_events(
         log("⚠️ IMAP credentials not configured. Skipping inbox sync.")
         return results
 
-    conn = get_db_connection(db_path)
-    try:
-        active = conn.execute(
-            """
-            SELECT email, company, last_message_id, root_message_id
-            FROM leads
-            WHERE status = 'IN_SEQUENCE' AND last_message_id IS NOT NULL
-            """
-        ).fetchall()
+    active = get_active_in_sequence_leads(db_path)
 
-        if not active:
-            log("ℹ️ No leads currently in 'IN_SEQUENCE' awaiting reply checks.")
+    if not active:
+        log("ℹ️ No leads currently in 'IN_SEQUENCE' awaiting reply checks.")
+        return results
+
+    log(f"🔄 Connecting to IMAP {host}:{port} to check events for {len(active)} active leads...")
+    with imaplib.IMAP4_SSL(host, port) as imap:
+        imap.login(user, password)
+        status, _ = imap.select("INBOX", readonly=True)
+        if status != "OK":
+            log(f"❌ Failed to select INBOX: {status}")
             return results
 
-        log(f"🔄 Connecting to IMAP {host}:{port} to check events for {len(active)} active leads...")
-        with imaplib.IMAP4_SSL(host, port) as imap:
-            imap.login(user, password)
-            status, _ = imap.select("INBOX", readonly=True)
-            if status != "OK":
-                log(f"❌ Failed to select INBOX: {status}")
-                return results
+        for row in active:
+            lead_email = row["email"]
+            msg_id = row["last_message_id"] or ""
+            clean_id = _clean_msg_id(msg_id)
 
-            now_iso = utc_now_iso()
+            # 1. Check for non-delivery bounce reports mentioning the lead address
+            # Search mailer-daemon or postmaster mentioning lead email in body
+            bounce_queries = [
+                f'(FROM "mailer-daemon" BODY "{lead_email}")',
+                f'(FROM "postmaster" BODY "{lead_email}")',
+            ]
+            is_bounced = False
+            for b_q in bounce_queries:
+                try:
+                    b_status, b_data = imap.search(None, b_q)
+                    if b_status == "OK" and b_data[0].split():
+                        is_bounced = True
+                        break
+                except Exception:
+                    pass
 
-            for row in active:
-                lead_email = row["email"]
-                msg_id = row["last_message_id"] or ""
-                clean_id = _clean_msg_id(msg_id)
+            if is_bounced:
+                update_lead_status(db_path, lead_email, "BOUNCED")
+                log(f"🔴 Bounce detected for {lead_email}. Marked as BOUNCED.")
+                results.append({"email": lead_email, "type": "BOUNCED", "detail": "NDR Bounce detected"})
+                continue
 
-                # 1. Check for non-delivery bounce reports mentioning the lead address
-                # Search mailer-daemon or postmaster mentioning lead email in body
-                bounce_queries = [
-                    f'(FROM "mailer-daemon" BODY "{lead_email}")',
-                    f'(FROM "postmaster" BODY "{lead_email}")',
-                ]
-                is_bounced = False
-                for b_q in bounce_queries:
+            # 2. Check for direct replies referencing our Message-ID or from the lead's address
+            has_replied = False
+            matched_msg_nums = []
+
+            # Attempt 1: Search by In-Reply-To header
+            if clean_id:
+                try:
+                    r_status, r_data = imap.search(None, f'HEADER In-Reply-To "{clean_id}"')
+                    if r_status == "OK" and r_data[0].split():
+                        has_replied = True
+                        matched_msg_nums = r_data[0].split()
+                except Exception:
+                    pass
+
+            # Attempt 2: Search by Sender email
+            if not has_replied:
+                try:
+                    r_status, r_data = imap.search(None, f'FROM "{lead_email}"')
+                    if r_status == "OK" and r_data[0].split():
+                        has_replied = True
+                        matched_msg_nums = r_data[0].split()
+                except Exception:
+                    pass
+
+            if has_replied:
+                # Check if reply is an opt-out (e.g. "stop" / "unsubscribe")
+                new_status = "REPLIED"
+                opt_out_detected = False
+
+                if matched_msg_nums:
                     try:
-                        b_status, b_data = imap.search(None, b_q)
-                        if b_status == "OK" and b_data[0].split():
-                            is_bounced = True
-                            break
+                        latest_num = matched_msg_nums[-1]
+                        fetch_status, msg_parts = imap.fetch(latest_num, "(RFC822.TEXT)")
+                        if fetch_status == "OK" and msg_parts:
+                            for part in msg_parts:
+                                if isinstance(part, tuple) and len(part) > 1:
+                                    body_text = part[1].decode(errors="ignore")
+                                    if _is_unsubscribe_reply(body_text):
+                                        opt_out_detected = True
+                                        break
                     except Exception:
                         pass
 
-                if is_bounced:
-                    conn.execute(
-                        "UPDATE leads SET status='BOUNCED', updated_at=? WHERE email=?",
-                        (now_iso, lead_email),
-                    )
-                    conn.commit()
-                    log(f"🔴 Bounce detected for {lead_email}. Marked as BOUNCED.")
-                    results.append({"email": lead_email, "type": "BOUNCED", "detail": "NDR Bounce detected"})
-                    continue
+                if opt_out_detected:
+                    new_status = "UNSUBSCRIBED"
+                    log(f"⛔ Opt-out request detected from {lead_email}. Marked as UNSUBSCRIBED.")
+                else:
+                    log(f"🟢 Direct reply detected from {lead_email}! Sequence halted & marked as REPLIED.")
 
-                # 2. Check for direct replies referencing our Message-ID or from the lead's address
-                has_replied = False
-                matched_msg_nums = []
-
-                # Attempt 1: Search by In-Reply-To header
-                if clean_id:
-                    try:
-                        r_status, r_data = imap.search(None, f'HEADER In-Reply-To "{clean_id}"')
-                        if r_status == "OK" and r_data[0].split():
-                            has_replied = True
-                            matched_msg_nums = r_data[0].split()
-                    except Exception:
-                        pass
-
-                # Attempt 2: Search by Sender email
-                if not has_replied:
-                    try:
-                        r_status, r_data = imap.search(None, f'FROM "{lead_email}"')
-                        if r_status == "OK" and r_data[0].split():
-                            has_replied = True
-                            matched_msg_nums = r_data[0].split()
-                    except Exception:
-                        pass
-
-                if has_replied:
-                    # Check if reply is an opt-out (e.g. "stop" / "unsubscribe")
-                    new_status = "REPLIED"
-                    opt_out_detected = False
-
-                    if matched_msg_nums:
-                        try:
-                            latest_num = matched_msg_nums[-1]
-                            fetch_status, msg_parts = imap.fetch(latest_num, "(RFC822.TEXT)")
-                            if fetch_status == "OK" and msg_parts:
-                                for part in msg_parts:
-                                    if isinstance(part, tuple) and len(part) > 1:
-                                        body_text = part[1].decode(errors="ignore")
-                                        if _is_unsubscribe_reply(body_text):
-                                            opt_out_detected = True
-                                            break
-                        except Exception:
-                            pass
-
-                    if opt_out_detected:
-                        new_status = "UNSUBSCRIBED"
-                        log(f"⛔ Opt-out request detected from {lead_email}. Marked as UNSUBSCRIBED.")
-                    else:
-                        log(f"🟢 Direct reply detected from {lead_email}! Sequence halted & marked as REPLIED.")
-
-                    conn.execute(
-                        "UPDATE leads SET status=?, updated_at=? WHERE email=?",
-                        (new_status, now_iso, lead_email),
-                    )
-                    conn.commit()
-                    results.append({"email": lead_email, "type": new_status, "detail": "Incoming email matched"})
-
-    finally:
-        conn.close()
+                update_lead_status(db_path, lead_email, new_status)
+                results.append({"email": lead_email, "type": new_status, "detail": "Incoming email matched"})
 
     return results

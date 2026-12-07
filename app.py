@@ -17,6 +17,8 @@ from db import (
     update_lead_status,
     get_recent_send_logs,
     clear_database,
+    mask_db_target,
+    test_database_connection,
 )
 from inbox_sync import test_imap_connection, sync_inbox_events
 from dispatcher import (
@@ -135,7 +137,13 @@ with st.sidebar:
                     st.error(msg)
 
     st.divider()
-    st.caption("RFC 5322 Plain-Text | IMAP In-Reply-To Threading | SQLite Storage")
+    if cfg.get("IS_CLOUD_DB"):
+        st.success("☁️ **Storage:** Neon PostgreSQL (Persistent)")
+    else:
+        st.warning("💾 **Storage:** Local SQLite (Temporary on Cloud)")
+        st.caption("Add `DATABASE_URL` in Streamlit Secrets for permanent cloud storage.")
+
+    st.caption("RFC 5322 Plain-Text | IMAP In-Reply-To Threading")
 
 # Main Header
 st.markdown('<div class="main-header">Python Pitch Automator</div>', unsafe_allow_html=True)
@@ -214,10 +222,10 @@ with tab_overview:
 
     with due_col:
         st.subheader("Upcoming / Due Pitches")
-        due_leads = get_due_leads(db_path, max_step=len(sequences), limit=5)
-        if due_leads:
+        all_due_leads = get_due_leads(db_path, max_step=len(sequences))
+        if all_due_leads:
             due_display = []
-            for d in due_leads:
+            for d in all_due_leads[:5]:
                 next_step = d["current_step"] + 1
                 due_display.append({
                     "Email": d["email"],
@@ -227,7 +235,7 @@ with tab_overview:
                     "Due At": d["next_send_at"] or "Immediate",
                 })
             st.dataframe(pd.DataFrame(due_display), use_container_width=True, hide_index=True)
-            st.caption(f"Showing up to 5 of {len(get_due_leads(db_path, max_step=len(sequences)))} due leads. Run them in the **Outreach Runner** tab.")
+            st.caption(f"Showing up to 5 of {len(all_due_leads)} due leads. Run them in the **Outreach Runner** tab.")
         else:
             st.success("✅ No pitches are currently pending or due right now!")
 
@@ -477,8 +485,7 @@ with tab_runner:
     st.divider()
     st.subheader("2. Outbound Pitch Dispatcher (SMTP)")
 
-    total_stats = get_lead_stats(db_path)
-    total_leads_count = total_stats["TOTAL"]
+    total_leads_count = stats["TOTAL"]
 
     col_toggle1, col_toggle2 = st.columns([1, 1])
     with col_toggle1:
@@ -489,7 +496,7 @@ with tab_runner:
         )
 
     due_list = get_due_leads(db_path, max_step=len(sequences), ignore_delay=ignore_delay_toggle)
-    quota_avail = remaining_daily_quota(db_path, int(cfg.get("DAILY_SEND_LIMIT", 40)))
+    quota_avail = quota_left
 
     col_q1, col_q2 = st.columns(2)
     with col_q1:
@@ -585,10 +592,17 @@ with tab_logs:
 # ==========================================
 with tab_settings:
     st.subheader("Mailbox & Operational Settings")
-    st.markdown(
-        "Credentials are read from and written to `.env`. "
-        "Always use a **secondary warmed domain** and an **App Password** (never your personal login password)."
-    )
+    if cfg.get("IS_CLOUD_DB"):
+        st.success(
+            "☁️ **Cloud Persistence Active (Neon PostgreSQL):** All settings, templates, leads, and send logs "
+            "saved here are stored permanently in Neon DB and survive Streamlit Cloud sleeps or restarts."
+        )
+    else:
+        st.info(
+            "💾 **Local Storage Mode:** Settings are saved to local `.env` and SQLite. "
+            "To persist across Streamlit Cloud restarts, add `DATABASE_URL` in **Manage app → Settings → Secrets**."
+        )
+    st.caption("Always use a **secondary warmed domain** and an **App Password** (never your personal login password).")
 
     with st.form("settings_form"):
         col_s1, col_s2 = st.columns(2)
@@ -620,7 +634,7 @@ with tab_settings:
         with col_g3:
             max_d = st.number_input("Max Delay Between Sends (seconds)", min_value=10, max_value=1200, value=int(cfg.get("MAX_DELAY_SEC", 420)))
 
-        save_btn = st.form_submit_button("💾 Save Settings to .env", type="primary")
+        save_btn = st.form_submit_button("💾 Save Settings Permanently", type="primary")
         if save_btn:
             new_settings = {
                 "SMTP_HOST": smtp_h.strip(),
@@ -634,14 +648,23 @@ with tab_settings:
                 "MIN_DELAY_SEC": int(min_d),
                 "MAX_DELAY_SEC": int(max_d),
             }
-            save_config(new_settings)
-            st.success("✅ Configuration successfully saved to `.env`!")
+            save_config(new_settings, db_path=db_path)
+            st.success("✅ Configuration saved permanently!")
             st.rerun()
 
     st.divider()
-    st.markdown("##### 📁 Local Paths")
-    st.text(f"Database: {cfg.get('DB_PATH')}")
-    st.text(f"Base Directory: {BASE_DIR}")
+    st.markdown("##### 🗄️ Database Storage & Diagnostics")
+    col_db1, col_db2 = st.columns([3, 1])
+    with col_db1:
+        st.text(f"Active Backend: {mask_db_target(db_path)}")
+        st.text(f"App Directory: {BASE_DIR}")
+    with col_db2:
+        if st.button("Test Database", use_container_width=True):
+            ok, msg = test_database_connection(db_path)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
     st.divider()
     with st.expander("🗑️ Danger Zone: Reset / Clear Database"):

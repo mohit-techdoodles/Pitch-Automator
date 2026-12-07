@@ -9,7 +9,7 @@ import argparse
 import sys
 from pathlib import Path
 from config import get_config, get_sequences
-from db import init_db, import_csv_file
+from db import init_db, import_csv_file, mask_db_target
 from inbox_sync import sync_inbox_events
 from dispatcher import run_pitch_dispatch
 
@@ -28,7 +28,7 @@ def main():
     config = get_config()
     db_path = config["DB_PATH"]
     csv_path = args.csv or config["CSV_PATH"]
-    sequences = get_sequences()
+    sequences = get_sequences(db_path=db_path)
 
     init_db(db_path)
     print("=" * 60)
@@ -64,7 +64,7 @@ def main():
         )
         print(f"   Dispatched {dispatch_results.get('sent', 0)} email(s).")
 
-    print("\n💾 Phase 4: All changes persisted to outreach.db.")
+    print(f"\n💾 Phase 4: All changes persisted to {mask_db_target(db_path)}.")
     print("🏁 Execution complete.\n")
 
 

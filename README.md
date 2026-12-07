@@ -37,7 +37,21 @@ Pitch Automator/
 
 ---
 
-## 🚀 Quick Start
+## ☁️ Streamlit Cloud Persistent Storage (Neon PostgreSQL)
+
+Streamlit Community Cloud uses an ephemeral filesystem, which resets local files when an app sleeps or restarts. To keep **Settings, Templates, Leads, and Send Logs** permanently across restarts:
+
+1. Create a free PostgreSQL database at [neon.tech](https://neon.tech) and copy your connection string (`postgresql://...`).
+2. Open your app on Streamlit Cloud → **Manage app** → **Settings** → **Secrets**.
+3. Add your Neon connection string:
+   ```toml
+   DATABASE_URL = "postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require"
+   ```
+4. Save secrets and reboot the app. The sidebar will display **`☁️ Storage: Neon PostgreSQL (Persistent)`**, and all settings, templates, leads, and send logs saved in the dashboard will persist permanently.
+
+---
+
+## 🚀 Quick Start (Local)
 
 ### 1. Install Dependencies
 ```bash

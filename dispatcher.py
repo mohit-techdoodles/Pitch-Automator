@@ -7,9 +7,8 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, formatdate
 from typing import Dict, Any, List, Tuple, Optional, Callable
-import sqlite3
 
-from db import get_db_connection, utc_now, utc_now_iso, get_daily_sent_count, get_due_leads
+from db import utc_now, get_daily_sent_count, get_due_leads, record_pitch_sent
 
 
 def test_smtp_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
@@ -267,7 +266,6 @@ def run_pitch_dispatch(
         return {"sent": 0, "quota_left": quota, "reason": "No due leads"}
 
     log(f"🎯 Found {len(due_leads)} lead(s) ready to process.")
-    conn = get_db_connection(db_path)
 
     # Initialize SMTP server connection if not dry run
     server = None
@@ -285,7 +283,6 @@ def run_pitch_dispatch(
         except Exception as e:
             err = f"Failed to connect to SMTP server: {str(e)}"
             log(f"❌ {err}")
-            conn.close()
             return {"sent": 0, "error": err}
 
     sent_count = 0
@@ -329,19 +326,9 @@ def run_pitch_dispatch(
             today_utc = now_dt.strftime("%Y-%m-%d")
             now_iso_str = now_dt.isoformat()
 
-            # Record send_log
-            conn.execute(
-                """
-                INSERT INTO send_log (email, step_number, message_id, sent_date_utc, sent_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (email_addr, next_step, generated_msg_id, today_utc, now_iso_str),
-            )
-
             # Determine next lead state
             root_id = lead["root_message_id"] or generated_msg_id
             if next_step < total_sequence_steps:
-                # Schedule follow up
                 next_step_cfg = sequences.get(str(next_step + 1), {})
                 delay_days = next_step_cfg.get("delay_days", 3)
                 next_send_dt = now_dt + timedelta(days=delay_days)
@@ -351,20 +338,17 @@ def run_pitch_dispatch(
                 next_send_iso = None
                 new_status = "COMPLETED"
 
-            conn.execute(
-                """
-                UPDATE leads
-                SET current_step = ?,
-                    status = ?,
-                    root_message_id = ?,
-                    last_message_id = ?,
-                    next_send_at = ?,
-                    updated_at = ?
-                WHERE email = ?
-                """,
-                (next_step, new_status, root_id, generated_msg_id, next_send_iso, now_iso_str, email_addr),
+            record_pitch_sent(
+                db_path=db_path,
+                email=email_addr,
+                step_number=next_step,
+                message_id=generated_msg_id,
+                sent_date_utc=today_utc,
+                sent_at_utc=now_iso_str,
+                root_message_id=root_id,
+                next_send_at=next_send_iso,
+                new_status=new_status,
             )
-            conn.commit()
             sent_count += 1
 
             if progress_callback:
@@ -382,7 +366,6 @@ def run_pitch_dispatch(
                 server.quit()
             except Exception:
                 pass
-        conn.close()
 
     new_quota = remaining_daily_quota(db_path, daily_limit)
     log(f"🎉 Batch complete. Sent {sent_count} email(s). Remaining quota today: {new_quota}/{daily_limit}.")
