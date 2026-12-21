@@ -215,6 +215,8 @@ def run_pitch_dispatch(
     dry_run: bool = False,
     sleep_between: bool = True,
     ignore_delay: bool = False,
+    campaign_id: int = 1,
+    step_filter: Optional[int] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Any]:
@@ -259,6 +261,8 @@ def run_pitch_dispatch(
         max_step=total_sequence_steps,
         limit=limit_to_fetch,
         ignore_delay=ignore_delay,
+        campaign_id=campaign_id,
+        step_filter=step_filter,
     )
 
     if not due_leads:
@@ -348,6 +352,7 @@ def run_pitch_dispatch(
                 root_message_id=root_id,
                 next_send_at=next_send_iso,
                 new_status=new_status,
+                campaign_id=campaign_id,
             )
             sent_count += 1
 

@@ -22,24 +22,26 @@ def main():
     parser.add_argument("--max", type=int, default=None, help="Maximum emails to send in this run")
     parser.add_argument("--no-sleep", action="store_true", help="Disable sleep between sends (for testing)")
     parser.add_argument("--csv", type=str, default=None, help="Custom CSV path to ingest")
+    parser.add_argument("--campaign", type=int, default=1, help="Campaign ID to execute (default: 1)")
+    parser.add_argument("--step", type=int, default=None, help="Optional specific step to send (e.g. 2 for Step 2 follow-up)")
 
     args = parser.parse_args()
 
     config = get_config()
     db_path = config["DB_PATH"]
     csv_path = args.csv or config["CSV_PATH"]
-    sequences = get_sequences(db_path=db_path)
+    sequences = get_sequences(db_path=db_path, campaign_id=args.campaign)
 
     init_db(db_path)
     print("=" * 60)
-    print("🚀 Python Pitch Automator - Starting Run")
+    print(f"🚀 Python Pitch Automator - Starting Run (Campaign {args.campaign})")
     print("=" * 60)
 
     # 1. Ingest Phase
     if not args.sync_only:
         if Path(csv_path).exists():
-            print(f"📥 Phase 1: Ingesting leads from {csv_path}...")
-            inserted, ignored = import_csv_file(db_path, csv_path)
+            print(f"📥 Phase 1: Ingesting leads from {csv_path} into Campaign {args.campaign}...")
+            inserted, ignored = import_csv_file(db_path, csv_path, campaign_id=args.campaign)
             print(f"   Inserted {inserted} new lead(s) (ignored {ignored} existing).")
         else:
             print(f"ℹ️ Ingest: CSV file '{csv_path}' not found. Continuing with existing database leads.")
@@ -60,6 +62,8 @@ def main():
             max_to_send=args.max,
             dry_run=args.dry_run,
             sleep_between=not args.no_sleep,
+            campaign_id=args.campaign,
+            step_filter=args.step,
             log_callback=print,
         )
         print(f"   Dispatched {dispatch_results.get('sent', 0)} email(s).")

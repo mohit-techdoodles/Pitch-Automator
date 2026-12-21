@@ -1,7 +1,7 @@
 import imaplib
 import email
 from email.header import decode_header
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 from db import get_active_in_sequence_leads, update_lead_status
 
 
@@ -41,8 +41,8 @@ def _is_unsubscribe_reply(text_content: str) -> bool:
 
 
 def sync_inbox_events(
-    db_path: str, config: Dict[str, Any], log_callback=None
-) -> List[Dict[str, str]]:
+    db_path: str, config: Dict[str, Any], log_callback=None, campaign_id: Optional[int] = None
+) -> List[Dict[str, Any]]:
     """
     Poll IMAP inbox for bounces and replies for active leads.
     Matches incoming replies by In-Reply-To header or sender address.
@@ -63,13 +63,13 @@ def sync_inbox_events(
         log("⚠️ IMAP credentials not configured. Skipping inbox sync.")
         return results
 
-    active = get_active_in_sequence_leads(db_path)
+    active = get_active_in_sequence_leads(db_path, campaign_id=campaign_id)
 
     if not active:
         log("ℹ️ No leads currently in 'IN_SEQUENCE' awaiting reply checks.")
         return results
 
-    log(f"🔄 Connecting to IMAP {host}:{port} to check events for {len(active)} active leads...")
+    log(f"🔄 Connecting to IMAP {host}:{port} to check events for {len(active)} active lead(s)...")
     with imaplib.IMAP4_SSL(host, port) as imap:
         imap.login(user, password)
         status, _ = imap.select("INBOX", readonly=True)
@@ -79,11 +79,11 @@ def sync_inbox_events(
 
         for row in active:
             lead_email = row["email"]
+            lead_cid = row.get("campaign_id")
             msg_id = row["last_message_id"] or ""
             clean_id = _clean_msg_id(msg_id)
 
             # 1. Check for non-delivery bounce reports mentioning the lead address
-            # Search mailer-daemon or postmaster mentioning lead email in body
             bounce_queries = [
                 f'(FROM "mailer-daemon" BODY "{lead_email}")',
                 f'(FROM "postmaster" BODY "{lead_email}")',
@@ -99,16 +99,15 @@ def sync_inbox_events(
                     pass
 
             if is_bounced:
-                update_lead_status(db_path, lead_email, "BOUNCED")
-                log(f"🔴 Bounce detected for {lead_email}. Marked as BOUNCED.")
-                results.append({"email": lead_email, "type": "BOUNCED", "detail": "NDR Bounce detected"})
+                update_lead_status(db_path, lead_email, "BOUNCED", campaign_id=lead_cid)
+                log(f"🔴 Bounce detected for {lead_email} (Campaign {lead_cid}). Marked as BOUNCED.")
+                results.append({"campaign_id": lead_cid, "email": lead_email, "type": "BOUNCED", "detail": "NDR Bounce detected"})
                 continue
 
             # 2. Check for direct replies referencing our Message-ID or from the lead's address
             has_replied = False
             matched_msg_nums = []
 
-            # Attempt 1: Search by In-Reply-To header
             if clean_id:
                 try:
                     r_status, r_data = imap.search(None, f'HEADER In-Reply-To "{clean_id}"')
@@ -118,7 +117,6 @@ def sync_inbox_events(
                 except Exception:
                     pass
 
-            # Attempt 2: Search by Sender email
             if not has_replied:
                 try:
                     r_status, r_data = imap.search(None, f'FROM "{lead_email}"')
@@ -129,7 +127,6 @@ def sync_inbox_events(
                     pass
 
             if has_replied:
-                # Check if reply is an opt-out (e.g. "stop" / "unsubscribe")
                 new_status = "REPLIED"
                 opt_out_detected = False
 
@@ -149,11 +146,11 @@ def sync_inbox_events(
 
                 if opt_out_detected:
                     new_status = "UNSUBSCRIBED"
-                    log(f"⛔ Opt-out request detected from {lead_email}. Marked as UNSUBSCRIBED.")
+                    log(f"⛔ Opt-out request detected from {lead_email} (Campaign {lead_cid}). Marked as UNSUBSCRIBED.")
                 else:
-                    log(f"🟢 Direct reply detected from {lead_email}! Sequence halted & marked as REPLIED.")
+                    log(f"🟢 Direct reply detected from {lead_email} (Campaign {lead_cid})! Sequence halted & marked as REPLIED.")
 
-                update_lead_status(db_path, lead_email, new_status)
-                results.append({"email": lead_email, "type": new_status, "detail": "Incoming email matched"})
+                update_lead_status(db_path, lead_email, new_status, campaign_id=lead_cid)
+                results.append({"campaign_id": lead_cid, "email": lead_email, "type": new_status, "detail": "Incoming email matched"})
 
     return results

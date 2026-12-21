@@ -62,6 +62,44 @@ DEFAULT_SEQUENCES = {
     },
 }
 
+DEFAULT_HOSPITAL_SEQUENCES = {
+    "1": {
+        "step": 1,
+        "delay_days": 0,
+        "subject": "Quick idea for {company}",
+        "body": (
+            "Hi {company} team,\n\n"
+            "I was reviewing {website} and wanted to reach out regarding how we help hospitals "
+            "streamline patient inquiries and operational workflows.\n\n"
+            "Would you be open to a brief 2-minute overview?\n\n"
+            "Best,\n{sender_name}\n\n"
+            "If this is not relevant, reply 'stop' and I will not follow up."
+        ),
+    },
+    "2": {
+        "step": 2,
+        "delay_days": 3,
+        "subject": "Re: Quick idea for {company}",
+        "body": (
+            "Hi {company} team,\n\n"
+            "Following up on my earlier note in case it got buried. Happy to share a quick "
+            "summary if this is relevant for {company}.\n\n"
+            "Best,\n{sender_name}"
+        ),
+    },
+    "3": {
+        "step": 3,
+        "delay_days": 5,
+        "subject": "Re: Quick idea for {company}",
+        "body": (
+            "Hi {company} team,\n\n"
+            "I will close the loop here so I do not crowd your inbox. Feel free to reach out "
+            "anytime if this becomes a priority for {company}.\n\n"
+            "Best,\n{sender_name}"
+        ),
+    },
+}
+
 
 def _get_st_secret(key: str) -> Optional[str]:
     """Safely read a key from Streamlit secrets without failing in CLI/non-Streamlit runs."""
@@ -189,51 +227,59 @@ def save_config(new_values: dict, db_path: Optional[str] = None):
         pass
 
 
-def get_sequences(db_path: Optional[str] = None, *args, **kwargs) -> Dict[str, Any]:
-    """Load sequences with priority: Database -> sequences.json -> DEFAULT_SEQUENCES."""
+def get_sequences(
+    db_path: Optional[str] = None, campaign_id: int = 1, *args, **kwargs
+) -> Dict[str, Any]:
+    """Load sequences for a campaign: Database -> (sequences.json for campaign 1) -> Defaults."""
     active_db = db_path or get_db_target()
+    cid = int(campaign_id)
 
     # 1. Try loading from Database (Neon PostgreSQL or local SQLite)
     try:
         from db import get_db_sequences, is_postgres
         if is_postgres(active_db) or Path(active_db).exists():
-            db_seqs = get_db_sequences(active_db)
+            db_seqs = get_db_sequences(active_db, campaign_id=cid)
             if db_seqs and len(db_seqs) > 0:
                 return db_seqs
     except Exception:
         pass
 
-    # 2. Try loading from sequences.json and seed database
-    if SEQUENCES_PATH.exists():
+    # 2. For Campaign 1, migrate from sequences.json if present
+    if cid == 1 and SEQUENCES_PATH.exists():
         try:
             with open(SEQUENCES_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data and isinstance(data, dict):
                     try:
                         from db import save_db_sequences
-                        save_db_sequences(active_db, data)
+                        save_db_sequences(active_db, data, campaign_id=cid)
                     except Exception:
                         pass
                     return data
         except Exception:
             pass
 
-    # 3. Fallback to default sequences and persist
-    save_sequences(DEFAULT_SEQUENCES, db_path=active_db)
-    return DEFAULT_SEQUENCES
+    # 3. Seed and return default sequences for the campaign
+    defaults = DEFAULT_HOSPITAL_SEQUENCES if cid == 2 else DEFAULT_SEQUENCES
+    save_sequences(defaults, db_path=active_db, campaign_id=cid)
+    return defaults
 
 
-def save_sequences(sequences: Dict[str, Any], db_path: Optional[str] = None, *args, **kwargs):
-    """Save updated sequence templates to Database (Neon/SQLite) and sequences.json."""
+def save_sequences(
+    sequences: Dict[str, Any], db_path: Optional[str] = None, campaign_id: int = 1, *args, **kwargs
+):
+    """Save updated sequence templates for a campaign to Database (and sequences.json for Campaign 1)."""
     active_db = db_path or get_db_target()
+    cid = int(campaign_id)
 
     # 1. Save to Database (permanent across Streamlit Cloud sleeps/restarts when using Neon)
     from db import save_db_sequences
-    save_db_sequences(active_db, sequences)
+    save_db_sequences(active_db, sequences, campaign_id=cid)
 
-    # 2. Mirror to local sequences.json (ignore errors on read-only containers)
-    try:
-        with open(SEQUENCES_PATH, "w", encoding="utf-8") as f:
-            json.dump(sequences, f, indent=2)
-    except Exception:
-        pass
+    # 2. Mirror Campaign 1 to local sequences.json (ignore errors on read-only containers)
+    if cid == 1:
+        try:
+            with open(SEQUENCES_PATH, "w", encoding="utf-8") as f:
+                json.dump(sequences, f, indent=2)
+        except Exception:
+            pass
